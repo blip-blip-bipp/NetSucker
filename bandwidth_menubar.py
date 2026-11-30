@@ -28,10 +28,12 @@ holds the default route, which is the same technique standalone meter
 apps use and needs no elevated privileges.
 """
 
+import atexit
 import os
 import subprocess
 import re
 import sys
+import threading
 import time
 import rumps
 
@@ -42,6 +44,121 @@ LOGIN_ITEM_ASKED_FLAG = os.path.join(PREFS_DIR, "asked_login_item")
 REFRESH_SECONDS = 3   # how often to poll
 TOP_N = 5             # how many apps to show
 MIN_KBPS = 0.5         # ignore anything below this — nobody cares about 3 bytes/sec
+
+# Dante (Audinate) UDP ports/ranges, per Audinate's published firewall guidance.
+# Unicast audio (RTP), multicast audio, PTP clock sync, and device control/monitoring.
+DANTE_UDP_PORTS = {319, 320, 4321, 8800}
+DANTE_UDP_RANGES = [(14336, 14600), (4440, 4455), (8700, 8708)]
+
+
+def is_dante_port(port):
+    if port in DANTE_UDP_PORTS:
+        return True
+    return any(lo <= port <= hi for lo, hi in DANTE_UDP_RANGES)
+
+
+# Quiet-mode tcpdump UDP line, e.g.:
+#   1732999999.123456 IP 192.168.1.23.14336 > 192.168.1.45.14336: UDP, length 188
+_UDP_LINE_RE = re.compile(r"IP6?\s+(\S+)\s+>\s+(\S+?):\s*UDP.*?length\s+(\d+)")
+# A link-layer frame tcpdump has no decoder for (unknown EtherType) — this is
+# where SoundGrid and AVB land, since both are raw-Ethernet protocols with no
+# IP header. We can't tell them apart from each other (or from stray LLDP/STP
+# chatter) without their actual EtherType values, so they're lumped together.
+_ETHERTYPE_LINE_RE = re.compile(r"ethertype.*?length\s+(\d+)", re.IGNORECASE)
+
+
+class AoipCapture:
+    """
+    Runs a persistent, unprivileged `tcpdump` on the active interface and
+    buckets bytes seen into "Dante" (recognized UDP ports) and "other L2"
+    (SoundGrid, AVB, and anything else tcpdump can't decode — raw Ethernet
+    frames with no IP header).
+
+    Needs /dev/bpf* to be readable by the current user (see
+    scripts/install_bpf_permissions.sh); without that, tcpdump can't open
+    the interface at all and `error` gets set to say so.
+    """
+
+    def __init__(self):
+        self.proc = None
+        self.thread = None
+        self.iface = None
+        self.lock = threading.Lock()
+        self.dante_bytes = 0
+        self.other_bytes = 0
+        self.error = None
+
+    def ensure_running(self, iface):
+        if not iface:
+            self.stop()
+            self.iface = None
+            return
+        if self.iface == iface and self.proc is not None and self.proc.poll() is None:
+            return
+        self.stop()
+        self.iface = iface
+        try:
+            self.proc = subprocess.Popen(
+                ["tcpdump", "-i", iface, "-l", "-n", "-tt", "-q"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except Exception as e:
+            self.proc = None
+            self.error = str(e)
+            return
+        self.error = None
+        proc = self.proc
+        self.thread = threading.Thread(target=self._read_loop, args=(proc,), daemon=True)
+        self.thread.start()
+
+    def _read_loop(self, proc):
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                m = _UDP_LINE_RE.search(line)
+                if m:
+                    src, dst, length = m.groups()
+                    length = int(length)
+                    ports = []
+                    for host_port in (src, dst):
+                        try:
+                            ports.append(int(host_port.rsplit(".", 1)[1]))
+                        except (IndexError, ValueError):
+                            pass
+                    if any(is_dante_port(p) for p in ports):
+                        with self.lock:
+                            self.dante_bytes += length
+                    continue
+                m2 = _ETHERTYPE_LINE_RE.search(line)
+                if m2:
+                    with self.lock:
+                        self.other_bytes += int(m2.group(1))
+
+        if proc is self.proc:
+            stderr = proc.stderr.read() if proc.stderr else ""
+            if stderr.strip():
+                self.error = stderr.strip().splitlines()[-1]
+            self.proc = None
+
+    def sample_and_reset(self):
+        with self.lock:
+            d, o = self.dante_bytes, self.other_bytes
+            self.dante_bytes = 0
+            self.other_bytes = 0
+        return d, o
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self.proc = None
 
 
 def sample_nettop():
@@ -228,6 +345,9 @@ class BandwidthApp(rumps.App):
         self.prev_iface = None
         self.prev_iface_bytes = None
         self.prev_iface_time = time.time()
+        self.aoip_capture = AoipCapture()
+        self.prev_aoip_time = time.time()
+        atexit.register(self.aoip_capture.stop)
         self.menu = [_menu_line("Warming up…")]
         self.timer = rumps.Timer(self.refresh, REFRESH_SECONDS)
         self.timer.start()
@@ -287,9 +407,27 @@ class BandwidthApp(rumps.App):
         item.add(_menu_line(f"Link: {link}"))
         return item
 
+    def _aoip_menu_item(self, dante_kbps, other_kbps):
+        """Submenu with the Dante and 'other L2' (SoundGrid/AVB/etc.) bandwidth meters."""
+        item = rumps.MenuItem("AoIP")
+        if self.aoip_capture.error:
+            item.add(_menu_line("Needs one-time setup — see README (BPF permissions)"))
+            return item
+        item.add(_menu_line(f"Dante: {_fmt_rate(dante_kbps)}"))
+        item.add(_menu_line(f"Other L2 (SoundGrid, AVB, etc.): {_fmt_rate(other_kbps)}"))
+        return item
+
     def refresh(self, _):
         now = time.time()
         self.title = self._meter_title(now)
+
+        self.aoip_capture.ensure_running(self.prev_iface)
+        dante_bytes, other_bytes = self.aoip_capture.sample_and_reset()
+        aoip_dt = max(now - self.prev_aoip_time, 0.1)
+        dante_kbps = dante_bytes / aoip_dt / 1024
+        other_kbps = other_bytes / aoip_dt / 1024
+        self.prev_aoip_time = now
+
         current = sample_nettop()
         dt = max(now - self.prev_time, 0.1)
 
@@ -311,6 +449,8 @@ class BandwidthApp(rumps.App):
         self.menu.clear()
 
         self.menu.add(self._nic_menu_item())
+        self.menu.add(rumps.separator)
+        self.menu.add(self._aoip_menu_item(dante_kbps, other_kbps))
         self.menu.add(rumps.separator)
 
         if not top:
